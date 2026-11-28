@@ -14,9 +14,13 @@ DeepSeek 网页端对话记录 · 一键备份
   python save_deepseek.py --limit 5  本次最多处理 5 个会话
 
 前置：
-  Edge 已登录 DeepSeek（保持登录即可，无需手动开调试端口）。
-  若调试端口未开启，脚本会自动建立目录联接并以调试模式重启 Edge —— 
-  这既保留了登录态，又绕过了 Chrome/Edge 136+ 对默认配置目录的调试限制。
+  Edge 已登录 DeepSeek。
+  脚本会用一个独立的配置目录（%LOCALAPPDATA%/DSBackupProfile）启动专用实例，
+  首次运行时自动把主 Edge 的登录态复制过去。
+
+  这样做的原因：Edge / Chrome 从 136 版起禁止对「默认配置目录」开启远程调试，
+  且对默认目录启动的实例每次都会弹「是否允许远程调试」的确认框。
+  改用独立目录后，两个问题都不存在，也不会影响你正在使用的浏览器。
 """
 
 import argparse
@@ -24,6 +28,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -84,20 +89,13 @@ class CDPError(RuntimeError):
 
 
 class CDP:
-    def __init__(self, port, browser_path=None):
+    def __init__(self, port):
         self.port = port
         self.ws = None
         self._id = 0
         self.session_id = None
-        url = None
-
-        if browser_path:
-            url = f'ws://127.0.0.1:{port}{browser_path}'
-        try:
-            self._connect(url)
-        except Exception:
-            url = self._discover_ws_url(port)
-            self._connect(url)
+        self.browser = 'unknown'
+        self._connect(self._discover_ws_url(port))
 
     def _connect(self, url):
         self.ws = websocket.create_connection(
@@ -110,6 +108,7 @@ class CDP:
 
     @staticmethod
     def _discover_ws_url(port):
+        # 优先 HTTP 端点
         try:
             with urllib.request.urlopen(f'http://127.0.0.1:{port}/json/version', timeout=5) as r:
                 info = json.loads(r.read().decode('utf-8', 'replace'))
@@ -117,7 +116,15 @@ class CDP:
                 return info['webSocketDebuggerUrl']
         except Exception:
             pass
-        raise CDPError(f'无法连接调试端口 {port}，请确认浏览器以 --remote-debugging-port={port} 启动')
+        # 退路：直接读 DevToolsActivePort
+        dp = os.path.join(PROFILE_DIR, 'DevToolsActivePort')
+        try:
+            lines = open(dp, encoding='utf-8', errors='replace').read().splitlines()
+            if lines and int(lines[0].strip()) == port and len(lines) > 1:
+                return f"ws://127.0.0.1:{port}{lines[1].strip()}"
+        except Exception:
+            pass
+        raise CDPError(f'无法连接调试端口 {port}')
 
     def call(self, method, params=None, session=None, timeout_extra=0):
         self._id += 1
@@ -187,38 +194,53 @@ class CDP:
         return raw
 
 
-# ---------------------------------------------------------------- 端口发现
-def candidate_ports():
-    ports = []
-    local = os.environ.get('LOCALAPPDATA', '')
-    roots = [
-        os.path.join(local, 'Microsoft', 'Edge', 'User Data'),
-        os.path.join(local, 'Google', 'Chrome', 'User Data'),
-    ]
-    for root in roots:
-        f = os.path.join(root, 'DevToolsActivePort')
-        if os.path.exists(f):
-            try:
-                lines = open(f, encoding='utf-8', errors='replace').read().splitlines()
-                if lines and lines[0].strip().isdigit():
-                    ports.append((int(lines[0].strip()), lines[1].strip() if len(lines) > 1 else None))
-            except Exception:
-                pass
-    for p in (9222, 9223, 9224, 9225):
-        if not any(x[0] == p for x in ports):
-            ports.append((p, None))
-    return ports
+# ---------------------------------------------------------------- 配置目录
+LOCALAPPDATA = os.environ.get('LOCALAPPDATA', '')
+MAIN_UDD = os.path.join(LOCALAPPDATA, 'Microsoft', 'Edge', 'User Data')
+PROFILE_DIR = os.path.join(LOCALAPPDATA, 'DSBackupProfile')
+DEBUG_PORT = 9229
+
+
+def profile_ready():
+    """独立配置目录里是否已有 localStorage（含 userToken）"""
+    ls = os.path.join(PROFILE_DIR, 'Default', 'Local Storage')
+    try:
+        return os.path.isdir(ls) and bool(os.listdir(ls))
+    except Exception:
+        return False
+
+
+def migrate_login_state():
+    """把主 Edge 配置里的登录态复制到独立配置目录
+
+    复制 Local State（加密密钥）与 Local Storage（含 userToken）。
+    不复制 Cookies / 扩展，保持目录干净。
+    """
+    src_state = os.path.join(MAIN_UDD, 'Local State')
+    src_ls = os.path.join(MAIN_UDD, 'Default', 'Local Storage')
+
+    if not os.path.isdir(src_ls):
+        return False, '主 Edge 配置目录里找不到 Local Storage'
+
+    try:
+        os.makedirs(os.path.join(PROFILE_DIR, 'Default'), exist_ok=True)
+        if os.path.exists(src_state):
+            shutil.copy2(src_state, os.path.join(PROFILE_DIR, 'Local State'))
+
+        dst_ls = os.path.join(PROFILE_DIR, 'Default', 'Local Storage')
+        if os.path.isdir(dst_ls):
+            shutil.rmtree(dst_ls, ignore_errors=True)
+        shutil.copytree(src_ls, dst_ls)
+        return True, None
+    except Exception as e:
+        return False, str(e)
 
 
 def connect_browser():
-    errors = []
-    for port, path in candidate_ports():
-        try:
-            cdp = CDP(port, path)
-            return cdp
-        except Exception as e:
-            errors.append(f'  {port}: {e}')
-    raise CDPError('找不到可用的浏览器调试端口。\n' + '\n'.join(errors))
+    try:
+        return CDP(DEBUG_PORT)
+    except Exception as e:
+        raise CDPError(f'无法连接调试端口 {DEBUG_PORT}：{e}')
 
 
 # ---------------------------------------------------------------- 浏览器托管
@@ -267,80 +289,31 @@ def find_edge_exe():
     return None
 
 
-def edge_running():
-    try:
-        out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq msedge.exe', '/NH'],
-                             capture_output=True, timeout=10)
-        txt = out.stdout.decode('gbk', 'replace')
-        return 'msedge.exe' in txt.lower()
-    except Exception:
-        return False
+def launch_edge_debug(exe):
+    """用独立配置目录启动 Edge
 
-
-def make_profile_link():
-    """为 Edge 默认配置目录建立目录联接，返回 (联接路径, 真实路径)
-
-    Chrome/Edge 136+ 禁止对默认配置目录开启远程调试。
-    用 junction 给同一份数据换个路径，既不复制数据也不丢登录态。
+    不碰用户正在用的主浏览器，因此不会触发 Edge 的远程调试确认弹窗
+    （那个弹窗只对默认配置目录弹出），也不会关掉用户的标签页。
     """
-    local = os.environ.get('LOCALAPPDATA', '')
-    real = os.path.join(local, 'Microsoft', 'Edge', 'User Data')
-    link = os.path.join(local, 'EdgeCdpLink')
+    os.makedirs(os.path.join(PROFILE_DIR, 'Default'), exist_ok=True)
 
-    if not os.path.isdir(real):
-        return None, real
-    if os.path.isdir(link):
-        return link, real
+    if not profile_ready():
+        log('  首次运行，从主 Edge 迁移登录态 ...')
+        ok, err = migrate_login_state()
+        if not ok:
+            log(f'  迁移失败：{err}')
+            log('  可以手动在打开的窗口里登录一次 DeepSeek')
+        else:
+            log(f'  已复制到 {PROFILE_DIR}')
 
-    r = subprocess.run(f'mklink /J "{link}" "{real}"', shell=True, capture_output=True)
-    if os.path.isdir(link):
-        return link, real
-    return None, real
-
-
-def last_used_profile(user_data_dir):
-    try:
-        with open(os.path.join(user_data_dir, 'Local State'), encoding='utf-8') as f:
-            return json.load(f).get('profile', {}).get('last_used') or 'Default'
-    except Exception:
-        return 'Default'
-
-
-def launch_edge_debug(exe, port=9222):
-    """以调试模式启动 Edge，必要时先关掉现有实例"""
-    link, real = make_profile_link()
-    if not link:
-        log('  无法建立配置目录联接（mklink /J 失败）')
-        return False
-
-    profile = last_used_profile(real)
-    log(f'  配置目录联接：{link}')
-    log(f'  使用配置文件：{profile}')
-
-    if edge_running():
-        log('  Edge 正在运行，需要先关闭（标签页会在重启后由 Edge 自行恢复）')
-        for i in (5, 4, 3, 2, 1):
-            print(f'    {i} 秒后执行，按 Ctrl+C 可取消 ...', end='\r', flush=True)
-            time.sleep(1)
-        print(' ' * 48, end='\r')
-        # 先请求正常退出，让它有机会保存会话；只有卡住才强杀
-        subprocess.run(['taskkill', '/IM', 'msedge.exe'], capture_output=True)
-        for _ in range(6):
-            time.sleep(1)
-            if not edge_running():
-                break
-        if edge_running():
-            subprocess.run(['taskkill', '/F', '/IM', 'msedge.exe'], capture_output=True)
-            time.sleep(1.5)
-
-    log('  启动调试模式 Edge ...')
+    log(f'  启动独立实例（端口 {DEBUG_PORT}）')
     DETACHED = 0x00000008
     NEWGRP = 0x00000200
     subprocess.Popen(
-        [exe, f'--remote-debugging-port={port}', f'--user-data-dir={link}',
-         f'--profile-directory={profile}', '--no-first-run', '--no-default-browser-check'],
+        [exe, f'--remote-debugging-port={DEBUG_PORT}', f'--user-data-dir={PROFILE_DIR}',
+         '--profile-directory=Default', '--no-first-run', '--no-default-browser-check'],
         creationflags=DETACHED | NEWGRP, close_fds=True)
-    return wait_port(port, 30)
+    return wait_port(DEBUG_PORT, 30)
 
 
 # ---------------------------------------------------------------- 页面内注入
@@ -617,29 +590,33 @@ def main():
     log('=' * 56)
 
     # 1. 连浏览器
-    log('[1/4] 连接浏览器调试端口 ...')
+    log('[1/4] 连接独立浏览器实例 ...')
     cdp = None
-    try:
-        cdp = connect_browser()
-    except CDPError as e:
+    if port_open(DEBUG_PORT):
+        try:
+            cdp = connect_browser()
+        except CDPError as e:
+            log(f'  端口在但不通：{e}')
+
+    if cdp is None:
         if args.no_launch:
-            log('  失败：' + str(e))
+            log(f'  调试端口 {DEBUG_PORT} 未开启（--no-launch 已禁用自动启动）')
             return 2
-        log('  调试端口未开启，尝试自动准备浏览器 ...')
         exe = find_edge_exe()
         if not exe:
-            log('  找不到 Microsoft Edge，请手动以调试模式启动浏览器')
-            log('  msedge.exe --remote-debugging-port=9222')
+            log('  找不到 Microsoft Edge')
             return 2
         if not launch_edge_debug(exe):
             log('  启动失败或端口未就绪')
-            log('  请确认 Edge 已完全退出后重试，或手动执行：')
-            log(f'  "{exe}" --remote-debugging-port=9222')
             return 2
-        try:
-            cdp = connect_browser()
-        except CDPError as e2:
-            log('  连接失败：' + str(e2))
+        for _ in range(15):
+            try:
+                cdp = connect_browser()
+                break
+            except CDPError:
+                time.sleep(1)
+        if cdp is None:
+            log('  连接失败')
             return 2
     log(f'  已连接：{cdp.browser}')
 

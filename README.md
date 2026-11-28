@@ -18,10 +18,14 @@
 
 前置：Windows + Microsoft Edge + Python 3.8 以上
 
-1. 确认 Edge 已打开并登录 https://chat.deepseek.com
+1. 确认 Edge 已登录 https://chat.deepseek.com
 2. 双击 `一键保存.bat`
 
-首次运行会拉取全部历史会话（500 个约 7 分钟），之后每次只同步差异（实测 4 秒）。
+首次运行会自动准备一个专用浏览器配置（从主 Edge 复制登录态），开一个独立窗口，
+然后拉取全部历史会话（500 个约 7 分钟）。之后每次只同步差异（实测 4 秒）。
+
+这个专用实例和你日常用的浏览器互不干扰：不共享扩展，不会关你的标签页，
+也不会触发 Edge 的远程调试确认弹窗。
 
 ### 命令行
 
@@ -120,7 +124,7 @@ http.get("/api/v0/chat_session/fetch_page", {
 - `count` 上限是 **100**，超过返回 `{"biz_code":1,"biz_msg":"illegal count"}`；小于等于 1 也非法
 - 游标是**闭区间**，下一页会重复上一页的最后一条，按会话 ID 去重即可
 
-### 踩坑二：Edge 136+ 不允许对默认配置目录开调试端口
+### 踩坑二：Edge 136+ 不让默认配置目录开调试端口
 
 从 Chromium 136 开始，`--remote-debugging-port` 如果作用于**默认用户数据目录**，会被**静默忽略**——
 浏览器正常启动、不报错、端口就是不监听。启动日志里只有一句：
@@ -129,22 +133,31 @@ http.get("/api/v0/chat_session/fetch_page", {
 DevTools remote debugging requires a non-default data directory
 ```
 
-而 DeepSeek 的登录态正好就在默认目录里，不能换新的。
+而 DeepSeek 的登录态正好就在默认目录里。
 
-解决办法是给同一份数据换一个访问路径——**目录联接（junction）**：
+**试过的弯路：目录联接（junction）**
 
-```bat
-mklink /J "%LOCALAPPDATA%\EdgeCdpLink" "%LOCALAPPDATA%\Microsoft\Edge\User Data"
+用 `mklink /J` 给同一份数据换个访问路径，确实能绕过端口限制（Edge 只做字符串比对），
+但有两个副作用：
 
-msedge.exe --remote-debugging-port=9222 ^
-  --user-data-dir="%LOCALAPPDATA%\EdgeCdpLink" ^
-  --profile-directory=Default
+1. Edge 对默认目录启动的实例，每次连接都会弹「是否允许远程调试」的确认框，点过也不记住
+2. 必须关掉用户正在使用的浏览器，才能独占那份配置
+
+**最终方案：独立配置目录 + 首次迁移登录态**
+
+`--user-data-dir` 指向一个全新的目录，Edge 就把它当成普通开发环境，端口正常开、**不弹确认框**。
+
+登录态按需要的那几样文件复制过去即可：
+
+```
+%LOCALAPPDATA%\Microsoft\Edge\User Data\Local State          → 加密密钥
+%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\Local Storage → 含 userToken 的 localStorage
 ```
 
-联接只是同一目录的另一个入口，不复制任何文件，Cookie、localStorage、扩展、书签全在原处，
-浏览器看到的却是一个「非默认路径」，限制不再触发。
+`Local State` 里的密钥用 Windows DPAPI 加密，同一用户同一台机器可直接解密，所以复制过去就能用：
+DeepSeek 仍是登录状态，不需要重新扫码。Cookies、扩展、书签都不复制，目录保持干净。
 
-脚本会自动完成这一步：检测不到调试端口 → 建联接 → 关闭现有 Edge → 用联接路径重启。
+脚本在首次运行时自动完成这一步；之后这个专用实例就一直带着登录态，随用随开。
 
 ### 为什么用 CDP 而不是 Selenium / Playwright
 
@@ -156,7 +169,9 @@ msedge.exe --remote-debugging-port=9222 ^
 - **只在 Windows + Edge 上验证过**。Chrome 同理，改一下可执行文件路径即可，但没实测
 - **依赖 DeepSeek 内部接口**。`/api/v0/` 不是公开 API，随时可能变更；变更后需要重新对齐参数
 - **需要 Python**。如果你不想装 Python，用现成的浏览器扩展更合适
-- 调试端口未开启时脚本会重启 Edge（有 5 秒倒计时可取消），标签页由 Edge 自行恢复
+- 首次运行会在 `%LOCALAPPDATA%\DSBackupProfile` 建一个专用配置目录，并开一个独立的 Edge 窗口；
+  之后它会一直存在，脚本只连接、不重启它，也不影响你日常用的浏览器
+- 如果 DeepSeek 登录失效，删掉 `DSBackupProfile\Default\Local Storage` 再运行，会重新从主配置迁移
 - 在网页端删除的会话，本地已备份的 Markdown 不会被自动删除，只从 `index.json` 移除
 
 ## 免责声明
@@ -189,4 +204,6 @@ Two non-obvious things this project documents:
 
 1. `fetch_page` pagination uses literal dotted keys — `lte_cursor.pinned` / `lte_cursor.updated_at`, `count` ≤ 100.
 2. Chromium 136+ silently ignores `--remote-debugging-port` on the default user-data-dir.
-   Workaround: a directory junction pointing at the same folder, passed as `--user-data-dir`.
+   Workaround: a dedicated profile directory (`%LOCALAPPDATA%\DSBackupProfile`), with the
+   login state copied over once from `Local State` + `Default\Local Storage`.
+   A separate profile also avoids Edge's recurring "allow remote debugging?" prompt.
